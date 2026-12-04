@@ -3,7 +3,7 @@ name = "xmip-core-transport-nats-jetstream"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-nats-jetstream"
+repository = "https://github.com/xmip-io/xmip-core-transport-nats-jetstream"
 description = "NATS JetStream transport: durable streams and pull consumers over NATS — publish acknowledged by sequence, fetch a batch, acknowledge each — a subject is a Location that survives a restart. A xmip-core-transport technology."
 publish.workspace = true
 
