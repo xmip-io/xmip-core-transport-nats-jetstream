@@ -19,8 +19,9 @@
 //! `$JS.API.*` subjects with JSON bodies, and delivery is a MSG whose reply
 //! subject is where the acknowledgement goes — so this sits on the nats
 //! technology's wire. Headers are not spoken: a pull that expires is silent
-//! and the read timeout ends the batch. TLS is `xmip-core-library-tls`'s,
-//! per ADR-0033.
+//! and the read timeout ends the batch. No TLS is spoken yet: this crate
+//! links no `xmip-core-library-tls`, the one TLS it would take (ADR-0033;
+//! open problem 278).
 //!
 //! The origin URI carries what the delivery knew:
 //! `nats-jetstream://server/orders/orders.new?seq=42`. A send target is
