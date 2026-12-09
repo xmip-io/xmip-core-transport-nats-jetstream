@@ -359,17 +359,13 @@ mod tests {
 
     #[test]
     fn nats_jetstream_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(
-            JetStreamTransport::SETTINGS.problems(),
-            Vec::<String>::new()
-        );
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
+        use xcore::settings::{Given, given};
+        JetStreamTransport::SETTINGS.assert_sound();
         let given = [
-            text("stream", "orders"),
-            text("subject", "orders.*"),
+            given("stream", "orders"),
+            given("subject", "orders.*"),
             ("batch".to_string(), Given::Integer(25)),
-            text("timeout", "2s"),
+            given("timeout", "2s"),
         ];
         let built = JetStreamTransport::open("bus:4222", Applies::Receive, &given).expect("built");
         assert_eq!(built.stream, "orders");
@@ -431,13 +427,12 @@ mod tests {
 
     #[test]
     fn a_send_location_publishes_to_its_subject_and_a_target_naming_another_wins() {
-        use xcore::settings::Given;
+        use xcore::settings::given;
         let far_end = far_end();
         let (listener, address) = far_end.bind().expect("binding");
         let location = format!("nats-jetstream://{address}");
         let sender = std::thread::spawn(move || {
-            let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
-            let given = [text("subject", "orders.new"), text("timeout", "2s")];
+            let given = [given("subject", "orders.new"), given("timeout", "2s")];
             let near = JetStreamTransport::open(&location, Applies::Send, &given)?;
             near.send(JetStreamTransport::own_target(&location), b"own")?;
             near.send("orders.cancel", b"other")
