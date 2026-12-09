@@ -8,14 +8,15 @@
 //! Clustering, disk, limits and the rest of a server are a server's.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
-use nats::wire::{Line, encode, read};
+use nats::session::refuse;
+use nats::wire::{Line, read, write};
 use serde_json::{Value, json};
 use transport::Taken;
-use transport::error::{Result, classify, protocol_error};
+use transport::error::{Result, protocol_error};
 use transport::socket;
 
 use crate::api::{self, ApiError};
@@ -41,6 +42,7 @@ pub enum Event {
     Termed(u64),
 }
 
+#[derive(Debug)]
 struct Stream {
     name: String,
     subjects: Vec<String>,
@@ -51,6 +53,7 @@ struct Stream {
     ids: BTreeMap<String, u64>,
 }
 
+#[derive(Debug)]
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -87,7 +90,7 @@ impl Session {
             "headers": true,
             "max_payload": 1_048_576,
         });
-        session.write(&Line::Info(info.to_string()))?;
+        write(&mut session.writer, &Line::Info(info.to_string()))?;
         match read(&mut session.reader)? {
             Some(Line::Connect(_)) => Ok(session),
             _ => Err(protocol_error(
@@ -130,7 +133,7 @@ impl Session {
     /// How many messages the stream holds.
     #[must_use]
     pub fn stored(&self) -> usize {
-        self.stream.as_ref().map_or(0, |s| s.messages.len())
+        self.stream.as_ref().map_or_default(|s| s.messages.len())
     }
 
     /// The next message the client publishes under the stream, or `None`
@@ -179,14 +182,10 @@ impl Session {
                 }
                 Some(Line::Sub { subject, sid, .. }) => self.subscribed.push((subject, sid)),
                 Some(Line::Unsub { sid }) => self.subscribed.retain(|(_, s)| *s != sid),
-                Some(Line::Ping) => self.write(&Line::Pong)?,
+                Some(Line::Ping) => write(&mut self.writer, &Line::Pong)?,
                 Some(Line::Pong | Line::Connect(_)) => {}
                 None => return Ok(None),
-                Some(other) => {
-                    self.write(&Line::Err("Unknown Protocol Operation".to_string()))?;
-                    socket::finish(&self.writer)?;
-                    return Err(protocol_error(format!("{other:?} from a client")));
-                }
+                Some(other) => return refuse(&mut self.writer, &other),
             }
         }
     }
@@ -201,8 +200,7 @@ impl Session {
         id: Option<String>,
     ) -> Result<Option<Event>> {
         if let Some(rest) = subject.strip_prefix(&format!("{}.", api::API)) {
-            let rest = rest.to_string();
-            return self.api(&rest, reply, &payload);
+            return self.api(rest, reply, &payload);
         }
         if subject.starts_with(api::ACK_PREFIX) {
             let seq = api::stream_seq_of(subject)
@@ -225,7 +223,7 @@ impl Session {
         let held = id.as_ref().and_then(|id| stream.ids.get(id).copied());
         let seq = held.unwrap_or_else(|| {
             stream.messages.push((subject.to_string(), payload.clone()));
-            u64::try_from(stream.messages.len()).unwrap_or(0)
+            stream.messages.len() as u64
         });
         if let Some(id) = id {
             stream.ids.insert(id, seq);
@@ -308,30 +306,28 @@ impl Session {
         let sid = self
             .sid_for(reply)
             .ok_or_else(|| protocol_error("a reply inbox nobody subscribed to"))?;
-        let stream_name = self.stream.as_ref().map_or_default(|s| s.name.clone());
-        let cursor = *self.consumers.entry(consumer.to_string()).or_insert(1);
-        let total = self.stream.as_ref().map_or(0, |s| s.messages.len());
+        let cursor = self.consumers.entry(consumer.to_string()).or_insert(1);
+        let Some(stream) = &self.stream else {
+            return Ok(0);
+        };
+        let total = stream.messages.len() as u64;
+        let from = *cursor;
+        // A sequence is its message's index plus one; a batch past what an
+        // index holds is every message there is.
+        let held = stream.messages.iter().zip(1u64..);
+        let room = usize::try_from(batch).unwrap_or(usize::MAX);
         let mut delivered = 0;
-        for seq in cursor..=u64::try_from(total).unwrap_or(0) {
-            if u64::try_from(delivered).unwrap_or(0) >= batch {
-                break;
-            }
-            let index = usize::try_from(seq - 1).unwrap_or(0);
-            let (subject, payload) = self
-                .stream
-                .as_ref()
-                .map(|s| s.messages[index].clone())
-                .expect("a stream with messages");
-            let pending = u64::try_from(total).unwrap_or(0) - seq;
-            let ack = api::ack_subject(&stream_name, consumer, 1, seq, seq, pending);
-            self.write(&Line::Msg {
-                subject,
+        for ((subject, payload), seq) in held.skip_while(|(_, seq)| *seq < from).take(room) {
+            let ack = api::ack_subject(&stream.name, consumer, 1, seq, seq, total - seq);
+            let message = Line::Msg {
+                subject: subject.clone(),
                 sid: sid.clone(),
                 reply: Some(ack),
-                payload,
-            })?;
+                payload: payload.clone(),
+            };
+            write(&mut self.writer, &message)?;
             delivered += 1;
-            self.consumers.insert(consumer.to_string(), seq + 1);
+            *cursor = seq + 1;
         }
         Ok(delivered)
     }
@@ -344,12 +340,13 @@ impl Session {
         let sid = self
             .sid_for(reply)
             .ok_or_else(|| protocol_error("a reply inbox nobody subscribed to"))?;
-        self.write(&Line::Msg {
+        let answer = Line::Msg {
             subject: reply.to_string(),
             sid,
             reply: None,
             payload: value.to_string().into_bytes(),
-        })
+        };
+        write(&mut self.writer, &answer)
     }
 
     fn sid_for(&self, subject: &str) -> Option<String> {
@@ -357,15 +354,6 @@ impl Session {
             .iter()
             .find(|(pattern, _)| matches(pattern, subject))
             .map(|(_, sid)| sid.clone())
-    }
-
-    fn write(&mut self, line: &Line) -> Result<()> {
-        self.writer
-            .write_all(&encode(line))
-            .map_err(|e| classify("writing a protocol line", &e))?;
-        self.writer
-            .flush()
-            .map_err(|e| classify("flushing a protocol line", &e))
     }
 }
 

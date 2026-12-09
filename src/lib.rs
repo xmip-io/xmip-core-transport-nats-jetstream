@@ -68,7 +68,7 @@ use transport::{
 use xcore::settings::{Read, Settings};
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct JetStreamTransport {
     server: String,
     stream: String,
@@ -111,7 +111,7 @@ impl JetStreamTransport {
     /// The durable consumer this Location pulls as. Two Locations with one
     /// name share one place in the stream.
     #[must_use]
-    pub fn as_consumer(mut self, consumer: impl Into<String>) -> Self {
+    pub fn pulling_as(mut self, consumer: impl Into<String>) -> Self {
         self.consumer = consumer.into();
         self
     }
@@ -284,7 +284,7 @@ impl Configured for JetStreamTransport {
         let mut transport =
             Self::new(address, stream, settings.text("subject")).named(settings.text("name"));
         if let Some(consumer) = settings.optional_text("consumer") {
-            transport = transport.as_consumer(consumer);
+            transport = transport.pulling_as(consumer);
         }
         if let Some(batch) = settings.optional_integer("batch") {
             let batch = usize::try_from(batch).map_err(|_| {
@@ -521,7 +521,7 @@ mod tests {
         let (listener, address) = far_end.bind().expect("binding");
         let receiver = std::thread::spawn(move || {
             let near = JetStreamTransport::new(address, "orders", "orders.*")
-                .as_consumer("probe")
+                .pulling_as("probe")
                 .in_batches_of(3)
                 .timing_out_after(secs(2));
             let mut arrived = near.receive()?.into_iter();
@@ -662,13 +662,13 @@ mod tests {
             }
         });
         let near = JetStreamTransport::new(address, "orders", "orders.*").timing_out_after(secs(2));
-        let error = near.connect().err().expect("no jetstream");
+        let error = near.connect().expect_err("no jetstream");
         assert!(!error.retryable);
         assert!(error.message.contains("does not run JetStream"));
         let mut client = near.connect().expect("connected");
         let error = client.flush().expect_err("a CONNECT from a server");
         assert!(!error.retryable);
-        assert!(!near.connect().err().expect("not nats").retryable);
+        assert!(!near.connect().expect_err("not nats").retryable);
         assert!(near.claims().is_none());
         assert_eq!(near.name(), "nats-jetstream");
     }

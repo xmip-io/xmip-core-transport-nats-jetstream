@@ -190,16 +190,17 @@ impl ApiError {
             },
         })
     }
+}
 
-    /// As a transport failure: the server's own trouble is retryable, a
-    /// request it refused is not.
-    #[must_use]
-    pub fn into_transport(self) -> TransportError {
-        let message = format!("JetStream answered {}: {}", self.code, self.description);
-        if self.code >= 500 {
-            TransportError::retryable(message)
+/// As a transport failure: the server's own trouble is retryable, a
+/// request it refused is not.
+impl From<ApiError> for TransportError {
+    fn from(error: ApiError) -> Self {
+        let message = format!("JetStream answered {}: {}", error.code, error.description);
+        if error.code >= 500 {
+            Self::retryable(message)
         } else {
-            TransportError::permanent(message)
+            Self::permanent(message)
         }
     }
 }
@@ -243,7 +244,7 @@ impl Answer {
     pub fn into_value(self) -> Result<Value> {
         match self {
             Self::Ok(value) => Ok(value),
-            Self::Error(error) => Err(error.into_transport()),
+            Self::Error(error) => Err(error.into()),
         }
     }
 }
@@ -300,7 +301,7 @@ mod tests {
         assert_eq!(parsed, Answer::Error(error.clone()));
         assert!(error.is_not_found());
         assert!(!parsed.into_value().expect_err("error").retryable);
-        assert!(ApiError::new(503, 0, "busy").into_transport().retryable);
+        assert!(TransportError::from(ApiError::new(503, 0, "busy")).retryable);
         assert!(Answer::parse(b"not json").is_err());
     }
 }

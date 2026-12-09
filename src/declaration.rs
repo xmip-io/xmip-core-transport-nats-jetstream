@@ -14,8 +14,10 @@ pub(crate) const DEFAULT_BATCH: usize = 10;
 
 /// Every setting a Location takes beyond its address, the server's host
 /// and port: where a Location connects.
-// DEFAULT_BATCH is ten, which no pointer width wraps.
-#[allow(clippy::cast_possible_wrap)]
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "DEFAULT_BATCH is ten, which no pointer width wraps; From is not const"
+)]
 pub const SETTINGS: &Settings = &Settings {
     technology: env!("CARGO_PKG_NAME"),
     settings: &[

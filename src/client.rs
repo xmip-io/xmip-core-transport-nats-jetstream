@@ -19,6 +19,7 @@ use transport::pool::Pooled;
 
 use crate::api::{self, Answer};
 
+#[derive(Debug)]
 pub struct JetStream {
     client: Client,
     inbox: String,
@@ -88,7 +89,7 @@ impl JetStream {
                     .into_value()
                     .map(|_| ())
             }
-            Answer::Error(error) => Err(error.into_transport()),
+            Answer::Error(error) => Err(error.into()),
         }
     }
 
@@ -105,7 +106,7 @@ impl JetStream {
                     .into_value()
                     .map(|_| ())
             }
-            Answer::Error(error) => Err(error.into_transport()),
+            Answer::Error(error) => Err(error.into()),
         }
     }
 
@@ -121,17 +122,16 @@ impl JetStream {
     /// the server refused the message.
     pub fn publish(&mut self, subject: &str, bytes: &[u8], key: Option<&str>) -> Result<u64> {
         let reply = self.next_reply();
-        let subject = subject.to_string();
         let payload = bytes.to_vec();
         self.client.write(&match key {
             Some(key) => Line::HPub {
-                subject: subject.clone(),
+                subject: subject.to_string(),
                 reply: Some(reply.clone()),
                 headers: vec![(api::MSG_ID.to_string(), key.to_string())],
                 payload,
             },
             None => Line::Pub {
-                subject: subject.clone(),
+                subject: subject.to_string(),
                 reply: Some(reply.clone()),
                 payload,
             },
