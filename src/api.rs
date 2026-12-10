@@ -76,12 +76,15 @@ pub fn consumer_config(stream: &str, durable: &str) -> Value {
 /// on the server so it does not outlive the client's patience.
 #[must_use]
 pub fn next_request(batch: usize, expires: Option<Duration>) -> Value {
-    let mut request = json!({ "batch": batch });
-    if let Some(expires) = expires {
-        let nanos = u64::try_from(expires.as_nanos()).unwrap_or(u64::MAX);
-        request["expires"] = json!(nanos);
+    match expires {
+        Some(expires) => {
+            // A ceiling: a wait past u64 nanoseconds, 584 years, is as long
+            // as the server can be asked to keep a pull open.
+            let nanos = u64::try_from(expires.as_nanos()).unwrap_or(u64::MAX);
+            json!({ "batch": batch, "expires": nanos })
+        }
+        None => json!({ "batch": batch }),
     }
-    request
 }
 
 /// The header a publish carries its deduplication key in: a stream holding
@@ -190,16 +193,17 @@ impl ApiError {
             },
         })
     }
+}
 
-    /// As a transport failure: the server's own trouble is retryable, a
-    /// request it refused is not.
-    #[must_use]
-    pub fn into_transport(self) -> TransportError {
-        let message = format!("JetStream answered {}: {}", self.code, self.description);
-        if self.code >= 500 {
-            TransportError::retryable(message)
+/// As a transport failure: the server's own trouble is retryable, a
+/// request it refused is not.
+impl From<ApiError> for TransportError {
+    fn from(error: ApiError) -> Self {
+        let message = format!("JetStream answered {}: {}", error.code, error.description);
+        if error.code >= 500 {
+            Self::retryable(message)
         } else {
-            TransportError::permanent(message)
+            Self::permanent(message)
         }
     }
 }
@@ -243,13 +247,15 @@ impl Answer {
     pub fn into_value(self) -> Result<Value> {
         match self {
             Self::Ok(value) => Ok(value),
-            Self::Error(error) => Err(error.into_transport()),
+            Self::Error(error) => Err(error.into()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -285,7 +291,7 @@ mod tests {
         let next = next_request(5, Some(Duration::from_secs(2)));
         assert_eq!(next["batch"], 5);
         assert_eq!(next["expires"], 2_000_000_000u64);
-        assert!(next_request(1, None).get("expires").is_none());
+        assert_matches!(next_request(1, None).get("expires"), None);
         assert_eq!(pub_ack("orders", 3, false)["seq"], 3);
         assert_eq!(pub_ack("orders", 3, true)["duplicate"], true);
     }
@@ -300,7 +306,7 @@ mod tests {
         assert_eq!(parsed, Answer::Error(error.clone()));
         assert!(error.is_not_found());
         assert!(!parsed.into_value().expect_err("error").retryable);
-        assert!(ApiError::new(503, 0, "busy").into_transport().retryable);
-        assert!(Answer::parse(b"not json").is_err());
+        assert!(TransportError::from(ApiError::new(503, 0, "busy")).retryable);
+        assert_matches!(Answer::parse(b"not json"), Err(_));
     }
 }
