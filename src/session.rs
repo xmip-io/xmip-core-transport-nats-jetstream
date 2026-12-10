@@ -7,6 +7,7 @@
 //! pull's batch with acknowledgement subjects, and records each `+ACK`.
 //! Clustering, disk, limits and the rest of a server are a server's.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -90,7 +91,10 @@ impl Session {
             "headers": true,
             "max_payload": 1_048_576,
         });
-        write(&mut session.writer, &Line::Info(info.to_string()))?;
+        write(
+            &mut session.writer,
+            &Line::Info(Cow::Owned(info.to_string())),
+        )?;
         match read(&mut session.reader)? {
             Some(Line::Connect(_)) => Ok(session),
             _ => Err(protocol_error(
@@ -164,6 +168,7 @@ impl Session {
                     reply,
                     payload,
                 }) => {
+                    let payload = payload.into_owned();
                     if let Some(event) = self.on_pub(&subject, reply.as_deref(), payload, None)? {
                         return Ok(Some(event));
                     }
@@ -175,12 +180,16 @@ impl Session {
                     payload,
                 }) => {
                     let id = headers.into_iter().find(|(name, _)| name == api::MSG_ID);
-                    let id = id.map(|(_, id)| id);
+                    let id = id.map(|(_, id)| id.into_owned());
+                    let payload = payload.into_owned();
                     if let Some(event) = self.on_pub(&subject, reply.as_deref(), payload, id)? {
                         return Ok(Some(event));
                     }
                 }
-                Some(Line::Sub { subject, sid, .. }) => self.subscribed.push((subject, sid)),
+                Some(Line::Sub { subject, sid, .. }) => {
+                    self.subscribed
+                        .push((subject.into_owned(), sid.into_owned()));
+                }
                 Some(Line::Unsub { sid }) => self.subscribed.retain(|(_, s)| *s != sid),
                 Some(Line::Ping) => write(&mut self.writer, &Line::Pong)?,
                 Some(Line::Pong | Line::Connect(_)) => {}
@@ -199,7 +208,10 @@ impl Session {
         payload: Vec<u8>,
         id: Option<String>,
     ) -> Result<Option<Event>> {
-        if let Some(rest) = subject.strip_prefix(&format!("{}.", api::API)) {
+        let api_rest = subject
+            .strip_prefix(api::API)
+            .and_then(|rest| rest.strip_prefix('.'));
+        if let Some(rest) = api_rest {
             return self.api(rest, reply, &payload);
         }
         if subject.starts_with(api::ACK_PREFIX) {
@@ -247,12 +259,18 @@ impl Session {
             ["STREAM", "INFO", _] => (api::not_found(10059, "stream not found"), None),
             ["STREAM", "CREATE", name] => {
                 let config = api::request(payload)?;
-                let subjects = config["subjects"]
-                    .as_array()
-                    .map_or_default(|s| s.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+                let subjects = config
+                    .get("subjects")
+                    .and_then(Value::as_array)
+                    .map_or_default(|s| {
+                        s.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    });
                 self.stream = Some(Stream {
                     name: (*name).to_string(),
-                    subjects: subjects.iter().map(ToString::to_string).collect(),
+                    subjects,
                     messages: Vec::new(),
                     ids: BTreeMap::new(),
                 });
@@ -273,7 +291,8 @@ impl Session {
                 )
             }
             ["CONSUMER", "MSG", "NEXT", _, consumer] => {
-                let batch = api::request(payload)?["batch"].as_u64().unwrap_or(1);
+                let request = api::request(payload)?;
+                let batch = request.get("batch").and_then(Value::as_u64).unwrap_or(1);
                 let delivered = self.deliver(consumer, batch, reply)?;
                 let event = Event::Fetched {
                     consumer: (*consumer).to_string(),
@@ -316,18 +335,21 @@ impl Session {
         // index holds is every message there is.
         let held = stream.messages.iter().zip(1u64..);
         let room = usize::try_from(batch).unwrap_or(usize::MAX);
-        let mut delivered = 0;
+        let mut delivered = 0usize;
         for ((subject, payload), seq) in held.skip_while(|(_, seq)| *seq < from).take(room) {
-            let ack = api::ack_subject(&stream.name, consumer, 1, seq, seq, total - seq);
+            // A sequence counts the messages held up to it, so it is never
+            // past the total, and the one after it never past u64.
+            let pending = total.saturating_sub(seq);
+            let ack = api::ack_subject(&stream.name, consumer, 1, seq, seq, pending);
             let message = Line::Msg {
-                subject: subject.clone(),
-                sid: sid.clone(),
-                reply: Some(ack),
-                payload: payload.clone(),
+                subject: Cow::Borrowed(subject),
+                sid: Cow::Borrowed(&sid),
+                reply: Some(Cow::Owned(ack)),
+                payload: Cow::Borrowed(payload),
             };
             write(&mut self.writer, &message)?;
-            delivered += 1;
-            *cursor = seq + 1;
+            delivered = delivered.wrapping_add(1);
+            *cursor = seq.wrapping_add(1);
         }
         Ok(delivered)
     }
@@ -341,10 +363,10 @@ impl Session {
             .sid_for(reply)
             .ok_or_else(|| protocol_error("a reply inbox nobody subscribed to"))?;
         let answer = Line::Msg {
-            subject: reply.to_string(),
-            sid,
+            subject: Cow::Borrowed(reply),
+            sid: Cow::Owned(sid),
             reply: None,
-            payload: value.to_string().into_bytes(),
+            payload: Cow::Owned(value.to_string().into_bytes()),
         };
         write(&mut self.writer, &answer)
     }

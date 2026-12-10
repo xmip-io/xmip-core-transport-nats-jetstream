@@ -76,12 +76,15 @@ pub fn consumer_config(stream: &str, durable: &str) -> Value {
 /// on the server so it does not outlive the client's patience.
 #[must_use]
 pub fn next_request(batch: usize, expires: Option<Duration>) -> Value {
-    let mut request = json!({ "batch": batch });
-    if let Some(expires) = expires {
-        let nanos = u64::try_from(expires.as_nanos()).unwrap_or(u64::MAX);
-        request["expires"] = json!(nanos);
+    match expires {
+        Some(expires) => {
+            // A ceiling: a wait past u64 nanoseconds, 584 years, is as long
+            // as the server can be asked to keep a pull open.
+            let nanos = u64::try_from(expires.as_nanos()).unwrap_or(u64::MAX);
+            json!({ "batch": batch, "expires": nanos })
+        }
+        None => json!({ "batch": batch }),
     }
-    request
 }
 
 /// The header a publish carries its deduplication key in: a stream holding
@@ -251,6 +254,8 @@ impl Answer {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -286,7 +291,7 @@ mod tests {
         let next = next_request(5, Some(Duration::from_secs(2)));
         assert_eq!(next["batch"], 5);
         assert_eq!(next["expires"], 2_000_000_000u64);
-        assert!(next_request(1, None).get("expires").is_none());
+        assert_matches!(next_request(1, None).get("expires"), None);
         assert_eq!(pub_ack("orders", 3, false)["seq"], 3);
         assert_eq!(pub_ack("orders", 3, true)["duplicate"], true);
     }
@@ -302,6 +307,6 @@ mod tests {
         assert!(error.is_not_found());
         assert!(!parsed.into_value().expect_err("error").retryable);
         assert!(TransportError::from(ApiError::new(503, 0, "busy")).retryable);
-        assert!(Answer::parse(b"not json").is_err());
+        assert_matches!(Answer::parse(b"not json"), Err(_));
     }
 }

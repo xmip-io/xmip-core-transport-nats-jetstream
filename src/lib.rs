@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive as `JetStream` messages. One message is one Stream,
 //! the stream, subject and sequence kept beside it.
@@ -287,7 +291,7 @@ impl Configured for JetStreamTransport {
             transport = transport.pulling_as(consumer);
         }
         if let Some(batch) = settings.optional_integer("batch") {
-            let batch = usize::try_from(batch).map_err(|_| {
+            let batch = usize::try_from(batch).ok().ok_or_else(|| {
                 TransportError::permanent(format!(
                     "a batch of {batch} is more than this system holds"
                 ))
@@ -345,6 +349,8 @@ impl Loopback for JetStreamTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use transport::payload::{edge_payloads, sized_payloads};
     use xcore::settings::Applies;
@@ -403,7 +409,7 @@ mod tests {
             drop(client);
             let mut impatient = JetStream::connect(&address, "probe", Some(secs(1)))?;
             let refused = impatient.publish("other.subject", b"nobody", None);
-            Ok::<_, transport::TransportError>((seq, refused))
+            Ok::<_, TransportError>((seq, refused))
         });
         let mut session = far_end.accept_one(&listener).expect("accepting");
         let first = session.next_publish().expect("first").expect("one");
@@ -418,9 +424,9 @@ mod tests {
             session.next_publish().expect("third").expect("one").bytes,
             b"third"
         );
-        assert!(session.next_publish().expect("closed").is_none());
+        assert_matches!(session.next_publish(), Ok(None), "closed");
         let mut session = far_end.accept_one(&listener).expect("fourth");
-        assert!(session.next_publish().expect("gave up").is_none());
+        assert_matches!(session.next_publish(), Ok(None), "gave up");
         assert_eq!(session.stored(), 0, "other.subject is not under orders.*");
         let (seq, refused) = sender.join().expect("thread").expect("sending");
         assert_eq!(seq, 1);
@@ -535,7 +541,7 @@ mod tests {
                 .next()
                 .expect("third")
                 .refused(transport::Refusal::Forbidden)?;
-            Ok::<_, transport::TransportError>((first, origin))
+            Ok::<_, TransportError>((first, origin))
         });
         let mut session = Session::accept(&listener, Some(secs(2)))
             .expect("accepting")
@@ -600,7 +606,7 @@ mod tests {
             for one in near.receive()? {
                 arrived.push(one.taken()?.bytes);
             }
-            Ok::<_, transport::TransportError>((arrived, near.consumers.opened()))
+            Ok::<_, TransportError>((arrived, near.consumers.opened()))
         });
         // A second's quiet ends the serving of the first session: the
         // client waits for the word to go on, its connection still open.
@@ -684,8 +690,8 @@ mod tests {
                 .starts_with("nats-jetstream://127.0.0.1:")
         );
         assert!(arrived.origin_uri.ends_with("/probe/probe?seq=1"));
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
     }
 
     #[test]

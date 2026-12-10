@@ -8,6 +8,7 @@
 //! request and reply `JetStream` speaks over it — a reply subject on the
 //! PUB, and the MSG that answers on it.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use codec::{hex, random};
@@ -69,9 +70,9 @@ impl JetStream {
         };
         let inbox = format!("{}.*", jetstream.inbox);
         jetstream.client.write(&Line::Sub {
-            subject: inbox,
+            subject: Cow::Owned(inbox),
             queue: None,
-            sid: "1".to_string(),
+            sid: Cow::Borrowed("1"),
         })?;
         Ok(jetstream)
     }
@@ -122,17 +123,17 @@ impl JetStream {
     /// the server refused the message.
     pub fn publish(&mut self, subject: &str, bytes: &[u8], key: Option<&str>) -> Result<u64> {
         let reply = self.next_reply();
-        let payload = bytes.to_vec();
+        let payload = Cow::Borrowed(bytes);
         self.client.write(&match key {
             Some(key) => Line::HPub {
-                subject: subject.to_string(),
-                reply: Some(reply.clone()),
-                headers: vec![(api::MSG_ID.to_string(), key.to_string())],
+                subject: Cow::Borrowed(subject),
+                reply: Some(Cow::Borrowed(&reply)),
+                headers: vec![(Cow::Borrowed(api::MSG_ID), Cow::Borrowed(key))],
                 payload,
             },
             None => Line::Pub {
-                subject: subject.to_string(),
-                reply: Some(reply.clone()),
+                subject: Cow::Borrowed(subject),
+                reply: Some(Cow::Borrowed(&reply)),
                 payload,
             },
         })?;
@@ -164,9 +165,9 @@ impl JetStream {
         let expires = self.client.read_timeout().map(|t| t.mul_f32(0.9));
         let request = api::next_request(batch, expires);
         self.client.write(&Line::Pub {
-            subject: api::msg_next(stream, consumer),
-            reply: Some(reply),
-            payload: request.to_string().into_bytes(),
+            subject: Cow::Owned(api::msg_next(stream, consumer)),
+            reply: Some(Cow::Owned(reply)),
+            payload: Cow::Owned(request.to_string().into_bytes()),
         })?;
         let mut arrived = Vec::new();
         while arrived.len() < batch {
@@ -184,8 +185,8 @@ impl JetStream {
                     );
                     arrived.push(Pulled {
                         origin_uri: origin,
-                        payload,
-                        ack_subject: ack,
+                        payload: payload.into_owned(),
+                        ack_subject: ack.into_owned(),
                     });
                 }
                 Ok(Some(_)) => {}
@@ -228,9 +229,9 @@ impl JetStream {
 
     fn answer(&mut self, ack_subject: &str, word: &[u8]) -> Result<()> {
         self.client.write(&Line::Pub {
-            subject: ack_subject.to_string(),
+            subject: Cow::Borrowed(ack_subject),
             reply: None,
-            payload: word.to_vec(),
+            payload: Cow::Borrowed(word),
         })?;
         self.flush()
     }
@@ -247,13 +248,13 @@ impl JetStream {
     fn request(&mut self, subject: &str, body: &Value) -> Result<Answer> {
         let reply = self.next_reply();
         let payload = if body.is_null() {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         } else {
-            body.to_string().into_bytes()
+            Cow::Owned(body.to_string().into_bytes())
         };
         self.client.write(&Line::Pub {
-            subject: subject.to_string(),
-            reply: Some(reply.clone()),
+            subject: Cow::Borrowed(subject),
+            reply: Some(Cow::Borrowed(&reply)),
             payload,
         })?;
         Answer::parse(&self.wait_for(&reply)?)
@@ -266,7 +267,7 @@ impl JetStream {
             match self.client.next_line()? {
                 Some(Line::Msg {
                     subject, payload, ..
-                }) if subject == reply => return Ok(payload),
+                }) if subject == reply => return Ok(payload.into_owned()),
                 Some(_) => {}
                 None => return Err(protocol_error("the server closed before answering")),
             }
@@ -274,7 +275,7 @@ impl JetStream {
     }
 
     fn next_reply(&mut self) -> String {
-        self.requests += 1;
+        self.requests = self.requests.wrapping_add(1);
         format!("{}.{}", self.inbox, self.requests)
     }
 }
