@@ -152,7 +152,10 @@ pub fn ack_subject(
 pub fn stream_seq_of(ack_subject: &str) -> Option<u64> {
     let tokens: Vec<&str> = ack_subject.split('.').collect();
     match tokens.as_slice() {
-        ["$JS", "ACK", _stream, _consumer, _delivered, stream_seq, ..] => stream_seq.parse().ok(),
+        ["$JS", "ACK", _, _, _, stream_seq, _, _, _]
+        | ["$JS", "ACK", _, _, _, _, _, stream_seq, _, _, _, ..] => {
+            stream_seq.parse().ok().filter(|n| *n > 0)
+        }
         _ => None,
     }
 }
@@ -277,6 +280,11 @@ mod tests {
         let ack = ack_subject("orders", "xmip", 1, 42, 7, 3);
         assert_eq!(ack, "$JS.ACK.orders.xmip.1.42.7.0.3");
         assert_eq!(stream_seq_of(&ack), Some(42));
+        assert_eq!(
+            stream_seq_of("$JS.ACK._.hash.orders.123.2.42.9.0.0.token"),
+            Some(42)
+        );
+        assert_eq!(stream_seq_of("$JS.ACK.orders.123.2.42"), None);
         assert_eq!(stream_seq_of("_INBOX.1.2"), None);
         assert_eq!(stream_seq_of("$JS.ACK.a.b.c.d"), None);
     }

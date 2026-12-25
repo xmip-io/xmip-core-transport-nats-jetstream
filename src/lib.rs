@@ -207,8 +207,14 @@ impl Transport for JetStreamTransport {
         Ok(pulled
             .into_iter()
             .map(|message| {
+                let sequence = match api::stream_seq_of(&message.ack_subject) {
+                    Some(number) => number.to_string(),
+                    None => String::new(),
+                };
                 let acknowledgement = answering(&self.consumers, &self.server, message.ack_subject);
-                Arrived::whole(message.origin_uri, message.payload, acknowledgement).detected()
+                Arrived::whole(message.origin_uri, message.payload, acknowledgement)
+                    .with_record(&["jetstream", &self.server, &self.stream, &sequence])
+                    .detected()
             })
             .collect())
     }
@@ -531,6 +537,7 @@ mod tests {
             let first = first.taken()?;
             let second = arrived.next().expect("second");
             let origin = second.origin_uri.clone();
+            assert!(second.source_record().is_some());
             second.failed()?;
             arrived
                 .next()
