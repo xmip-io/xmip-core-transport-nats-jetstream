@@ -15,9 +15,12 @@ publish waits for the stream's acknowledgement: no answer means no stream
 took it, and that is retryable.
 
 A Receive Location pulls on a connection kept the same way, the stream and
-consumer made sure of once, on its first receive. Each receive pulls one
-batch, no more than `batch` and the room the runtime gives it; a pull that
-expires is silent, and the timeout ends the batch.
+consumer made sure of once, on its first receive. It pulls no more
+than `batch` and the room the runtime gives it. What has come is handed on at
+once, and a receive waits only where nothing has: for the timeout where one is
+set, and until the node stops where none is (`transport::Pool::delivered`). A
+pull that has not filled stands for the receives after it, until it expires as
+the timeout nears.
 
 ## Acknowledgement
 
@@ -37,13 +40,9 @@ A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`) publish
 
 ## Security
 
-- **The wire.** Clear on receive and on send: neither this crate nor the
-  nats technology under it links TLS (Transport Layer Security).
-- **What it presents.** Nothing: the nats technology's CONNECT names no user,
-  token or key, so a JetStream Location naming a secret is refused as its
-  node starts.
-- **Not spoken yet.** As for core NATS: TLS, and a token, a user's password
-  or an NKey; a server that demands one refuses Xmip (open problem 278).
+- **The wire.** Where `tls` is on, the connection Xmip makes is in Xmip's own TLS (Transport Layer Security, `xmip-core-library-tls`) once the server's INFO is read, as NATS starts it, and anything the server says between the two is refused, the server's certificate checked against the system's trust store for `tls_name`, or the address's host, before the login is said. It is in the clear when `tls` is left out, and so is a loopback's far end, `Session`.
+- **What it presents.** A user and its password in CONNECT, as the nats technology says it, on a send and on a receive alike (`Configured::FRAMES`, `Login`): the password is the Location's own `secret`, beside the `username` setting, or a Party's `password` identity, the user it names with it. It is read as each connection opens, never per Message on a kept one. A Location naming no user presents nothing, and one naming its own secret and no `username` is refused as its node starts.
+- **Not spoken yet.** As for core NATS: a token, an NKey or a client's certificate (open problem 278).
 
 ## The declaration
 
@@ -54,9 +53,12 @@ A keyed send (the key `Transport::send_from` is handed, `Outgoing::key`) publish
 | `stream` | receive | required | the stream made sure of and pulled from |
 | `subject` | both | required | the subject the stream covers; a send's when its target names none |
 | `consumer` | receive | `xmip` | the durable consumer pulled as; one name, one place |
-| `batch` | receive | 10 | the most messages one receive pulls |
+| `batch` | receive | 10 | the most messages asked for at once |
 | `name` | both | `xmip` | the name presented to the server in CONNECT |
-| `timeout` | both | optional | the wait on a stalled server; a quiet one ends a batch |
+| `username` | both | optional | the user logged in as with the Location's secret; no login when left out |
+| `tls` | both | off | connect in Xmip's TLS, the server's certificate checked against the system's trust store before anything is presented |
+| `tls_name` | both | optional | the name the server's certificate is checked for; the address's host when left out |
+| `timeout` | both | optional | the wait on a stalled server, and for a first message; unbounded when unset |
 
 ## Verification
 

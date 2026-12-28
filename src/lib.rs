@@ -23,9 +23,8 @@
 //! `$JS.API.*` subjects with JSON bodies, and delivery is a MSG whose reply
 //! subject is where the acknowledgement goes — so this sits on the nats
 //! technology's wire. Headers are not spoken: a pull that expires is silent
-//! and the read timeout ends the batch. No TLS is spoken yet: this crate
-//! links no `xmip-core-library-tls`, the one TLS it would take (ADR-0033;
-//! open problem 278).
+//! and the read timeout ends the batch. The login, and Xmip's TLS where
+//! the Location asks, are the nats technology's (`nats::securing`).
 //!
 //! The origin URI carries what the delivery knew:
 //! `nats-jetstream://server/orders/orders.new?seq=42`. A send target is
@@ -54,6 +53,8 @@ pub use client::{JetStream, Pulled};
 #[cfg(feature = "default")]
 use declaration::{DEFAULT_BATCH, DEFAULT_CONSUMER};
 #[cfg(feature = "default")]
+use nats::securing::Secured;
+#[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
 pub use session::{Event, Session};
@@ -81,6 +82,8 @@ pub struct JetStreamTransport {
     name: String,
     batch: usize,
     timeout: Option<Duration>,
+    /// The TLS and the login each connection is secured by.
+    secured: Secured,
     /// The connections a send publishes on, connected once per server and
     /// kept.
     publishers: Pool<JetStream>,
@@ -107,6 +110,7 @@ impl JetStreamTransport {
             name: nats::declaration::DEFAULT_NAME.to_string(),
             batch: DEFAULT_BATCH,
             timeout: None,
+            secured: Secured::default(),
             publishers: Pool::new(),
             consumers: Pool::new(),
         }
@@ -139,7 +143,8 @@ impl JetStreamTransport {
     /// # Errors
     /// Where the server could not be reached or does not run `JetStream`.
     pub fn connect(&self) -> Result<JetStream> {
-        JetStream::connect(&self.server, &self.name, self.timeout)
+        let securing = self.secured.now(&self.server, "nats-jetstream")?;
+        JetStream::secured(&self.server, &self.name, self.timeout, &securing, false)
     }
 
     /// Bind as the far end clients connect to, and report the address.
@@ -185,16 +190,21 @@ impl Transport for JetStreamTransport {
     }
 
     fn waiting(&self) -> transport::Waiting {
-        transport::Waiting::Waits("a pull waits on the server until its batch or its expiry")
+        transport::Waiting::Waits(
+            "what has come is handed on at once; \
+             where nothing has, a pull waits for the first",
+        )
     }
 
-    /// Pull one batch, on the connection the first receive opened and made
+    /// What a pull has delivered, at most a batch, or the first that comes
+    /// where nothing has: on the connection the first receive opened and made
     /// sure of the stream and consumer on, and kept. Nothing is
     /// acknowledged here: each message's [`answering`] `+ACK`s it after the
     /// receive cycle accepted it, `+TERM`s it when it refused it and
     /// `-NAK`s it when the cycle failed.
     fn receive_up_to(&self, most: usize) -> Result<Vec<Arrived>> {
-        let pulled = self.consumers.exchange(
+        let batch = self.batch.min(most);
+        let pulled = self.consumers.delivered(
             self.server.as_str(),
             || {
                 let mut client = self.connect()?;
@@ -202,7 +212,8 @@ impl Transport for JetStreamTransport {
                 client.ensure_consumer(&self.stream, &self.consumer)?;
                 Ok(client)
             },
-            |client| client.fetch(&self.stream, &self.consumer, self.batch.min(most)),
+            batch,
+            |client| client.next_pulled(&self.stream, &self.consumer, batch),
         )?;
         Ok(pulled
             .into_iter()
@@ -219,10 +230,18 @@ impl Transport for JetStreamTransport {
             .collect())
     }
 
+    fn stop_waiting(&self) {
+        self.consumers.stop_waiting();
+    }
+
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered(
             "one PUB carries the whole body within the server's max_payload",
         )
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one MSG carries the whole body")
     }
 
     /// Publish on the connection kept for the server, connected on the
@@ -243,7 +262,10 @@ impl JetStreamTransport {
         let (server, subject) = self.resolve(target);
         self.publishers.exchange(
             server,
-            || JetStream::publishing(server, &self.name, self.timeout),
+            || {
+                let securing = self.secured.now(server, "nats-jetstream")?;
+                JetStream::secured(server, &self.name, self.timeout, &securing, true)
+            },
             |client| client.publish(subject, bytes, key).map(|_| ()),
         )
     }
@@ -304,7 +326,18 @@ impl Configured for JetStreamTransport {
             })?;
             transport = transport.in_batches_of(batch);
         }
+        transport.secured = Secured::configured(settings);
         Ok(transport)
+    }
+
+    /// CONNECT presents a user and its password.
+    const FRAMES: &'static [transport::Frame] = &[transport::Frame::Login];
+
+    /// The password the identity presents, beside the user it or `username`
+    /// names.
+    fn presenting(mut self, presenting: transport::Presenting) -> Result<Self> {
+        self.secured = self.secured.presenting(presenting)?;
+        Ok(self)
     }
 }
 
@@ -531,18 +564,21 @@ mod tests {
                 .pulling_as("probe")
                 .in_batches_of(3)
                 .timing_out_after(secs(2));
-            let mut arrived = near.receive()?.into_iter();
-            let first = arrived.next().expect("first");
+            let mut came = std::collections::VecDeque::new();
+            let mut next = || {
+                while came.is_empty() {
+                    came.extend(near.receive()?);
+                }
+                transport::arrived::next_arrival(came.pop_front(), "came")
+            };
+            let first = next()?;
             assert!(first.defers());
             let first = first.taken()?;
-            let second = arrived.next().expect("second");
+            let second = next()?;
             let origin = second.origin_uri.clone();
             assert!(second.source_record().is_some());
             second.failed()?;
-            arrived
-                .next()
-                .expect("third")
-                .refused(transport::Refusal::Forbidden)?;
+            next()?.refused(transport::Refusal::Forbidden)?;
             Ok::<_, TransportError>((first, origin))
         });
         let mut session = Session::accept(&listener, Some(secs(2)))
@@ -588,6 +624,30 @@ mod tests {
         assert_eq!(events[0], Event::StreamCreated("orders".into()));
         assert_eq!(events[1], Event::ConsumerCreated("xmip".into()));
         assert!(receiver.join().expect("thread").expect("empty").is_empty());
+    }
+
+    #[test]
+    fn a_pull_that_did_not_fill_hands_on_what_came_and_stands_for_the_next_receive() {
+        let (listener, address) = far_end().bind().expect("binding");
+        // No timeout: a receive that waits waits for good.
+        let near = JetStreamTransport::new(address, "orders", "orders.*").in_batches_of(3);
+        let receiver = std::thread::spawn(move || {
+            let mut arrived = near.receive()?;
+            assert_eq!(arrived.len(), 1);
+            arrived.remove(0).taken()?;
+            near.stop_waiting();
+            near.receive().map(|arrived| arrived.len())
+        });
+        let mut session = Session::accept(&listener, Some(secs(5)))
+            .expect("accepting")
+            .with_stream("orders", &["orders.*"])
+            .with_messages("orders.new", &[b"lone"]);
+        let mut pulls = 0;
+        while let Some(event) = session.next_event().expect("serving") {
+            pulls += usize::from(matches!(event, Event::Fetched { .. }));
+        }
+        assert_eq!(receiver.join().expect("thread").expect("ended"), 0);
+        assert_eq!(pulls, 1);
     }
 
     #[test]
@@ -703,5 +763,39 @@ mod tests {
             let arrived = loopback.round(&payload).expect(name);
             assert!(arrived.bytes == payload, "{name} came back changed");
         }
+    }
+
+    #[test]
+    fn a_location_logs_in_and_connects_in_tls_where_it_asks() {
+        use transport::secured::Kept;
+        use xcore::settings::{Given, given};
+        let far_end = far_end();
+        let (listener, address) = far_end.bind().expect("binding");
+        let (guarded, trust) = transport::connected::behind_tls(&address, 1).expect("in TLS");
+        let kept = std::sync::Arc::new(Kept::default());
+        let settings = [
+            given("subject", "orders.new"),
+            given("username", "orders"),
+            ("tls".to_string(), Given::Boolean(true)),
+            given("timeout", "2s"),
+        ];
+        let mut near = JetStreamTransport::open(&guarded, Applies::Send, &settings)
+            .expect("built")
+            .presenting(kept.presenting("example.jetstream"))
+            .expect("a user is named");
+        assert!(near.secured.securing.guard.is_some(), "tls is read");
+        near.secured.securing.guard = Some(trust);
+        let unset = near.send("orders.new", b"none").expect_err("not set");
+        assert!(
+            unset.message.contains("'example.jetstream' is not set"),
+            "{unset}"
+        );
+        let password = xcore::SecretKind::Password;
+        kept.set("example.jetstream", password, &Kept::drawn());
+        let sender = std::thread::spawn(move || near.send("orders.new", b"sealed"));
+        let mut session = far_end.accept_one(&listener).expect("accepting");
+        let sent = session.next_publish().expect("published").expect("one");
+        assert_eq!(sent.bytes, b"sealed");
+        sender.join().expect("thread").expect("sent");
     }
 }

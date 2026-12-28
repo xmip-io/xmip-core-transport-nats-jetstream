@@ -13,10 +13,14 @@ use std::time::Duration;
 
 use codec::{hex, random};
 use nats::Client;
+use nats::securing::Securing;
 use nats::wire::Line;
 use serde_json::Value;
 use transport::error::{Result, TransportError, protocol_error};
 use transport::pool::Pooled;
+use transport::subscription::Subscribed;
+use xcore::clock::nanos;
+use xcore::{Clock, SystemClock};
 
 use crate::api::{self, Answer};
 
@@ -25,6 +29,34 @@ pub struct JetStream {
     client: Client,
     inbox: String,
     requests: u64,
+    /// The pull that stands, and what the server still owes it.
+    pull: Option<Pull>,
+    /// The message looked ahead to, and how looking ended where it failed.
+    ahead: Option<Result<Option<Pulled>>>,
+}
+
+/// A pull the server answers with messages as they come.
+#[derive(Debug)]
+struct Pull {
+    stream: String,
+    /// The subject the server says it ran out on.
+    reply: String,
+    /// How many messages of it have not come.
+    left: usize,
+    /// When the server lets it go, on the monotonic clock; `None` where it
+    /// stands until they came.
+    until: Option<i128>,
+}
+
+impl Pull {
+    /// Whether nothing more comes of it.
+    fn over(&self) -> bool {
+        self.left == 0 || self.until.is_some_and(|until| now() >= until)
+    }
+}
+
+fn now() -> i128 {
+    SystemClock.monotonic_nanos()
 }
 
 /// One message a pull took: where it came from, its body, and the subject
@@ -57,6 +89,22 @@ impl JetStream {
         Self::open(Client::connect_with_headers(server, name, timeout)?)
     }
 
+    /// Connect to `server` secured as `securing` says, a publisher's
+    /// connection where it says it sends `headers`.
+    ///
+    /// # Errors
+    /// As [`JetStream::connect`], where TLS could not be agreed, and where
+    /// the server refused the login.
+    pub fn secured(
+        server: &str,
+        name: &str,
+        timeout: Option<Duration>,
+        securing: &Securing,
+        headers: bool,
+    ) -> Result<Self> {
+        Self::open(Client::secured(server, name, timeout, securing, headers)?)
+    }
+
     fn open(client: Client) -> Result<Self> {
         let info: Value = serde_json::from_str(client.info())
             .map_err(|e| protocol_error(format!("an INFO that is not JSON: {e}")))?;
@@ -67,6 +115,8 @@ impl JetStream {
             client,
             inbox: format!("{}.{}", api::INBOX, hex::encode(&random::array::<16>())),
             requests: 0,
+            pull: None,
+            ahead: None,
         };
         let inbox = format!("{}.*", jetstream.inbox);
         jetstream.client.write(&Line::Sub {
@@ -153,52 +203,91 @@ impl JetStream {
             .ok_or_else(|| protocol_error("a publish acknowledged without a sequence"))
     }
 
-    /// Pull up to `batch` messages from `consumer` on `stream`, none of
-    /// them acknowledged. The batch ends when it is full or the server has
-    /// been quiet for the read timeout; nothing there is an empty vector.
+    /// The next message of `consumer` on `stream`, not acknowledged, or
+    /// `None` when the server closed or its pull ran out. Where no pull
+    /// stands, one for up to `batch` messages is asked for first; it stands
+    /// until they came, over as many receives as it takes, or until the
+    /// server lets it go as this connection's read timeout nears.
     ///
     /// # Errors
-    /// Where the connection broke before anything arrived, or the server
-    /// reported an error.
-    pub fn fetch(&mut self, stream: &str, consumer: &str, batch: usize) -> Result<Vec<Pulled>> {
+    /// Where the connection broke, nothing arrived before the timeout, or
+    /// the server reported an error.
+    pub fn next_pulled(
+        &mut self,
+        stream: &str,
+        consumer: &str,
+        batch: usize,
+    ) -> Result<Option<Pulled>> {
+        if let Some(ahead) = self.ahead.take() {
+            return ahead;
+        }
+        if self.pull.as_ref().is_none_or(Pull::over) {
+            self.ask(stream, consumer, batch)?;
+        }
+        while self.pull.is_some() {
+            match self.client.next_line()? {
+                Some(line) => {
+                    if let Some(pulled) = self.pulled(line) {
+                        return Ok(Some(pulled));
+                    }
+                }
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Ask for up to `batch` messages.
+    fn ask(&mut self, stream: &str, consumer: &str, batch: usize) -> Result<()> {
         let reply = self.next_reply();
         let expires = self.client.read_timeout().map(|t| t.mul_f32(0.9));
         let request = api::next_request(batch, expires);
+        self.pull = Some(Pull {
+            stream: stream.to_string(),
+            reply: reply.clone(),
+            left: batch,
+            until: expires.map(|expires| now().saturating_add(nanos(expires))),
+        });
         self.client.write(&Line::Pub {
             subject: Cow::Owned(api::msg_next(stream, consumer)),
             reply: Some(Cow::Owned(reply)),
             payload: Cow::Owned(request.to_string().into_bytes()),
-        })?;
-        let mut arrived = Vec::new();
-        while arrived.len() < batch {
-            match self.client.next_line() {
-                Ok(Some(Line::Msg {
-                    subject,
-                    reply: Some(ack),
-                    payload,
-                    ..
-                })) if ack.starts_with(api::ACK_PREFIX) => {
-                    let seq = api::stream_seq_of(&ack).unwrap_or(0);
-                    let origin = format!(
-                        "nats-jetstream://{}/{stream}/{subject}?seq={seq}",
-                        self.client.server()
-                    );
-                    arrived.push(Pulled {
-                        origin_uri: origin,
-                        payload: payload.into_owned(),
-                        ack_subject: ack.into_owned(),
-                    });
-                }
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(error) if error.retryable => break,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(arrived)
+        })
     }
 
-    /// `+ACK` a message [`JetStream::fetch`] took, to its acknowledgement
+    /// The message `line` delivered, counted off its pull. The server's word
+    /// that a pull ran out lets it go.
+    fn pulled(&mut self, line: Line<'static>) -> Option<Pulled> {
+        let Line::Msg {
+            subject,
+            reply,
+            payload,
+            ..
+        } = line
+        else {
+            return None;
+        };
+        let pull = self.pull.as_mut()?;
+        let Some(ack) = reply.filter(|ack| ack.starts_with(api::ACK_PREFIX)) else {
+            self.pull
+                .take_if(|pull| *subject == pull.reply && pull.over());
+            return None;
+        };
+        let seq = api::stream_seq_of(&ack).unwrap_or(0);
+        let origin_uri = format!(
+            "nats-jetstream://{}/{}/{subject}?seq={seq}",
+            self.client.server(),
+            pull.stream
+        );
+        pull.left = pull.left.saturating_sub(1);
+        Some(Pulled {
+            origin_uri,
+            payload: payload.into_owned(),
+            ack_subject: ack.into_owned(),
+        })
+    }
+
+    /// `+ACK` a message [`JetStream::next_pulled`] took, to its acknowledgement
     /// subject, so the server does not deliver it again; flushed, so the
     /// server has read it.
     ///
@@ -208,7 +297,7 @@ impl JetStream {
         self.answer(ack_subject, api::ACK)
     }
 
-    /// `-NAK` a message [`JetStream::fetch`] took, so the server delivers
+    /// `-NAK` a message [`JetStream::next_pulled`] took, so the server delivers
     /// it again now rather than after the consumer's ack wait; flushed.
     ///
     /// # Errors
@@ -217,7 +306,7 @@ impl JetStream {
         self.answer(ack_subject, api::NAK)
     }
 
-    /// `+TERM` a message [`JetStream::fetch`] took: the server stops
+    /// `+TERM` a message [`JetStream::next_pulled`] took: the server stops
     /// delivering it without counting it processed, and publishes a
     /// `MSG_TERMINATED` advisory where something listens for one; flushed.
     ///
@@ -284,5 +373,25 @@ impl Pooled for JetStream {
     /// While the server has not closed the connection.
     fn usable(&mut self) -> bool {
         self.client.usable()
+    }
+}
+
+impl Subscribed for JetStream {
+    fn more(&mut self) -> bool {
+        while self.ahead.is_none() {
+            let Some(line) = self.client.come() else {
+                return false;
+            };
+            self.ahead = match line {
+                Ok(Some(line)) => self.pulled(line).map(|pulled| Ok(Some(pulled))),
+                Ok(None) => Some(Ok(None)),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        true
+    }
+
+    fn reads(&self) -> Result<net::reads::Reads> {
+        self.client.reads()
     }
 }

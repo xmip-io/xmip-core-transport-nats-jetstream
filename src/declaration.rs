@@ -55,6 +55,9 @@ pub const SETTINGS: &Settings = &Settings {
             applies: Applies::Receive,
         },
         nats::declaration::NAME,
+        nats::declaration::USERNAME,
+        transport::TLS,
+        transport::TLS_NAME,
         transport::configured::timeout(
             Applies::Both,
             None,
