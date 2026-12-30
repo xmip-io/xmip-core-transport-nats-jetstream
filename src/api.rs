@@ -80,7 +80,7 @@ pub fn next_request(batch: usize, expires: Option<Duration>) -> Value {
         Some(expires) => {
             // A ceiling: a wait past u64 nanoseconds, 584 years, is as long
             // as the server can be asked to keep a pull open.
-            let nanos = u64::try_from(expires.as_nanos()).unwrap_or(u64::MAX);
+            let nanos = xcore::clock::nanos_u64(expires);
             json!({ "batch": batch, "expires": nanos })
         }
         None => json!({ "batch": batch }),
